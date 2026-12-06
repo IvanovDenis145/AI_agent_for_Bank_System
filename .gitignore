@@ -1,0 +1,53 @@
+# ===== Секреты и конфиденциальные данные =====
+.env
+.env.*
+!.env.example          # если захотите хранить шаблон без секретов
+*.key
+*.pem
+secrets.toml
+.streamlit/secrets.toml
+
+# ===== Данные банка и векторная база =====
+# Документы банка и результаты индексации не должны попадать в публичный репозиторий
+data/knowledge_base/
+data/chroma/
+*.pdf
+*.docx
+*.xlsx
+# Если нужно хранить тестовые документы, положите их в отдельную папку и раскомментируйте:
+# !data/samples/
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+ENV/
+
+# ===== Jupyter =====
+.ipynb_checkpoints/
+
+# ===== Логи и временные файлы =====
+*.log
+logs/
+*.tmp
+*.bak
+*.swp
+.DS_Store
+Thumbs.db
+
+# ===== IDE =====
+.vscode/
+.idea/
+*.iml
+
+# ===== Streamlit =====
+.streamlit/secrets.toml
