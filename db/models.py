@@ -18,6 +18,7 @@ class User(Base):
     phone: Mapped[Optional[str]] = mapped_column(String(20), unique=True, index=True)
     email: Mapped[Optional[str]] = mapped_column(String(255), index=True)
     role: Mapped[str] = mapped_column(String(16), default="user")
+    hashed_password: Mapped[Optional[str]] = mapped_column(String(255))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

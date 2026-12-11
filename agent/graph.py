@@ -2,12 +2,16 @@ import os
 import uuid
 import sqlite3
 from typing import Annotated, TypedDict, Literal, Optional
+from venv import logger
 
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage
 from langchain_gigachat.chat_models import GigaChat
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.sqlite import SqliteSaver
+from config.prompts import RAG_SYSTEM_PROMPT, OPERATION_SYSTEM_PROMPT
+
+from tools import MockBankingAPI
 
 from rag.chain import retriever, format_docs
 
@@ -19,6 +23,7 @@ class AgentState(TypedDict):
     question: str
     intent: Optional[str]         # "consultation" или "operation"
     operation_name: Optional[str] # "balance", "block", "history"
+    tool_name: Optional[str]
     context: Optional[str]
     tool_result: Optional[dict]
 
@@ -32,6 +37,8 @@ llm = GigaChat(
     streaming=True,
 )
 
+banking_api = MockBankingAPI()
+
 _checkpoint_conn = sqlite3.connect("data/langgraph_checkpoints.db", check_same_thread=False)
 checkpointer = SqliteSaver(_checkpoint_conn)
 
@@ -39,18 +46,34 @@ checkpointer = SqliteSaver(_checkpoint_conn)
 # ---------- 3. Узлы графа ----------
 def intent_router(state: AgentState) -> dict:
     # Если UI-меню передало explicit intent="operation", сразу идем в операции
+    # И ОБЯЗАТЕЛЬНО очищаем старые данные из памяти!
     if state.get("intent") == "operation":
-        return {"intent": "operation"}
+        return {
+            "intent": "operation", 
+            "tool_result": None, 
+            "tool_name": None, 
+            "context": None
+        }
     
     question = state["question"].lower()
     
     # Проверяем, не пытается ли пользователь сделать операцию текстом
     operation_keywords = ["покажи баланс", "мой баланс", "заблокируй", "переведи", "отправь", "история операций"]
     if any(kw in question for kw in operation_keywords):
-        return {"intent": "reject_operation"}
+        return {
+            "intent": "reject_operation",
+            "tool_result": None, 
+            "tool_name": None, 
+            "context": None
+        }
         
-    # Во всех остальных случаях — это консультация (RAG)
-    return {"intent": "consultation"}
+    # Во всех остальных случаях — это консультация (RAG). Очищаем старые операции!
+    return {
+        "intent": "consultation",
+        "tool_result": None, 
+        "tool_name": None, 
+        "context": None
+    }
 
 
 def route_by_intent(state: AgentState) -> str:
@@ -77,57 +100,50 @@ def retrieve(state: AgentState) -> dict:
 
 
 def tool_call(state: AgentState) -> dict:
-    """Имитация вызова банковских API на основе выбранной кнопки."""
+    """Вызов банковского API на основе выбранной кнопки."""
     op = state.get("operation_name")
     
-    if op == "balance":
-        result = {"balance": 15000.50, "currency": "RUB"}
-    elif op == "block":
-        result = {"status": "success", "message": "Ваша карта успешно заблокирована."}
-    elif op == "history":
-        result = {
-            "transactions": [
-                {"date": "2026-12-01", "amount": -1500, "description": "Оплата в магазине"},
-                {"date": "2026-11-30", "amount": 5000, "description": "Зачисление зарплаты"},
-            ]
-        }
-    else:
-        result = {"error": "Неизвестная операция"}
+    try:
+        if op == "balance":
+            # Делаем запрос к API
+            api_response = banking_api.get_balance(account_id="40817810099910004312")
+            result = api_response.get("data", api_response)
+            
+        elif op == "block":
+            api_response = banking_api.block_card(card_id="4276123456789012")
+            result = api_response # Для блокировки возвращаем весь ответ (там есть message)
+            
+        elif op == "history":
+            api_response = banking_api.get_transaction_history(account_id="40817810099910004312")
+            result = api_response.get("data", api_response)
+            
+        else:
+            result = {"error": "Неизвестная операция"}
+            
+    except Exception as e:
+        # Обработка непредвиденных ошибок (например, таймаут сети)
+        logger.error(f"Ошибка при вызове Banking API: {e}")
+        result = {"error": "Сервис временно недоступен. Попробуйте позже."}
     
-    return {"tool_result": result}
+    # Возвращаем результат и имя операции для логирования
+    return {"tool_result": result, "tool_name": op}
 
 
 def generate_response(state: AgentState) -> dict:
     context = state.get("context", "")
     tool_result = state.get("tool_result", None)
+    intent = state.get("intent") # <-- Смотрим на текущее намерение
     history = state.get("messages", [])
     
-    # Если инструмент вернул ошибку
-    if tool_result and "error" in tool_result:
-        response_text = "Извините, не удалось выполнить операцию. Обратитесь в службу поддержки."
-        return {"messages": [AIMessage(content=response_text)]}
+    # ВЕТКА 1: ОПЕРАЦИИ
+    if intent == "operation":
+        # ...
+        system = OPERATION_SYSTEM_PROMPT.format(tool_result=tool_result)
 
-    if tool_result and "error" not in tool_result:
-        # Ветка успешной операции
-        system = f"""Ты — помощник клиента банка. Ответь на запрос пользователя, используя результат вызова инструмента.
-Результат операции: {tool_result}
-Правила:
-1. Объясни результат простым и понятным языком.
-2. Не выдумывай цифры, которых нет в результате."""
+    # ВЕТКА 2: КОНСУЛЬТАЦИИ (RAG)
     else:
-        # Ветка консультации (RAG)
-        if not context or context.strip() == "":
-            system = "Ты — помощник банка. В документации нет ответа. Вежливо сообщи об этом и предложи обратиться в поддержку."
-        else:
-            system = f"""Ты — помощник клиента банка. Отвечай на русском языке, вежливо и по делу.
-Правила:
-1. Отвечай ТОЛЬКО на основе фрагментов документации, приведённых ниже.
-2. Не выдумывай цифры, ставки, комиссии и сроки.
-3. Перефразируй сложные формулировки в простые.
-
-Фрагменты документации:
-{context}
-"""
+        # ...
+        system = RAG_SYSTEM_PROMPT.format(context=context)
     
     messages_for_llm = [SystemMessage(content=system)]
     for msg in history[-6:]:

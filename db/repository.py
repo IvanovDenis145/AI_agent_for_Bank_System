@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
-
+from sqlalchemy import func
 from sqlalchemy import select, desc
 from sqlalchemy.orm import Session as DBSession
 
@@ -32,6 +32,36 @@ def create_user(
 def get_user(db: DBSession, user_id: uuid.UUID) -> Optional[User]:
     return db.get(User, user_id)
 
+def get_all_users(db: DBSession) -> list[User]:
+    return list(db.execute(select(User).order_by(User.created_at)).scalars().all())
+
+def update_user_role(db: DBSession, user_id: uuid.UUID, new_role: str) -> bool:
+    user = db.get(User, user_id)
+    if user:
+        user.role = new_role
+        db.commit()
+        return True
+    return False
+
+def get_system_metrics(db: DBSession) -> dict:
+    total_users = db.execute(select(func.count(User.id))).scalar()
+    total_sessions = db.execute(select(func.count(Session.id))).scalar()
+    total_tool_calls = db.execute(select(func.count(ToolCall.id))).scalar()
+    
+    # Среднее время выполнения операций (в мс)
+    avg_duration = db.execute(select(func.avg(ToolCall.duration_ms))).scalar() or 0
+    
+    likes = db.execute(select(func.count(Feedback.id)).where(Feedback.rating == 1)).scalar()
+    dislikes = db.execute(select(func.count(Feedback.id)).where(Feedback.rating == -1)).scalar()
+    
+    return {
+        "users": total_users,
+        "sessions": total_sessions,
+        "tool_calls": total_tool_calls,
+        "avg_duration_ms": round(float(avg_duration), 2),
+        "likes": likes,
+        "dislikes": dislikes
+    }
 
 def get_or_create_user_by_phone(
     db: DBSession, phone: str, full_name: Optional[str] = None
@@ -69,6 +99,37 @@ def get_user_sessions(
         .limit(limit)
     )
     return list(db.execute(stmt).scalars().all())
+
+def get_user_by_login(db: DBSession, login: str) -> Optional[User]:
+    """Ищет пользователя по телефону или email."""
+    user = db.execute(select(User).where(User.phone == login)).scalar_one_or_none()
+    if not user:
+        user = db.execute(select(User).where(User.email == login)).scalar_one_or_none()
+    return user
+
+def register_user(db: DBSession, login: str, password_hash: str, role: str = "user", full_name: str = "Клиент") -> User:
+    """Регистрирует нового пользователя."""
+    is_email = "@" in login
+    user = User(
+        phone=None if is_email else login,
+        email=login if is_email else None,
+        hashed_password=password_hash,
+        role=role,
+        full_name=full_name
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+def delete_session(db: DBSession, session_id: uuid.UUID) -> bool:
+    """Удаляет сессию и все связанные с ней данные (каскадно)."""
+    sess = db.get(Session, session_id)
+    if sess:
+        db.delete(sess)
+        db.commit()
+        return True
+    return False
 
 
 # ---------- Message ----------
